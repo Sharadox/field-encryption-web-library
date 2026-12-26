@@ -1,6 +1,6 @@
 {
   "name": "@sharadox/field-encryption-web-library",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Server-side field encryption at rest: AES-GCM with versioned keys from the environment, blind indexes for lookups and uniqueness, a field registry, and reversible column migrations with a dry run.",
   "private": false,
   "license": "SEE LICENSE IN LICENSE.md",

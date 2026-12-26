@@ -16,6 +16,8 @@ const SAVEPOINT = sql.id("field_encryption_dry_run");
  * Runs a column migration's work in one transaction: its own (committed, or rolled back on a dry run) or, when given
  * one, the caller's (a dry run then rolls back to a savepoint, leaving the rest of the caller's transaction as it
  * was). The work's result comes back either way; a failure rolls back what the work did and is thrown again.
+ * Deferred constraints are made immediate for the rest of the transaction first (`set constraints all immediate`):
+ * Postgres refuses to alter a table with pending deferred trigger events, and the checks still run, row by row.
  *
  * @example
  * const report = await runColumnTransaction(database, dryRun, async (transaction) => {
@@ -26,8 +28,12 @@ const SAVEPOINT = sql.id("field_encryption_dry_run");
 export async function runColumnTransaction<Schema, Result>(
   database: Kysely<Schema>,
   dryRun: boolean,
-  work: ColumnTransactionWork<Schema, Result>,
+  given: ColumnTransactionWork<Schema, Result>,
 ): Promise<Result> {
+  const work: ColumnTransactionWork<Schema, Result> = async (transaction) => {
+    await sql`set constraints all immediate`.execute(transaction);
+    return given(transaction);
+  };
   if (database.isTransaction) {
     if (!dryRun) return work(database);
     await sql`savepoint ${SAVEPOINT}`.execute(database);
