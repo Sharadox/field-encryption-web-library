@@ -4,4 +4,4 @@ What changed in each version of `@sharadox/field-encryption-web-library`, newest
 
 ## 0.1.0
 
-Started from the Sharadox library template: the scaffold, its license and the branch flow.
+First version: field encryption (AES-256-GCM, a key per column derived with HKDF-SHA-256, versioned master keys from `FIELD_ENCRYPTION_KEYS`), blind indexes (`FIELD_INDEX_KEY`), the field registry, and the column migrations `encryptColumn`, `decryptColumn` and `rotateColumn` with a dry run and counts-only reports.
