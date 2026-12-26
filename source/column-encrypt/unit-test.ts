@@ -240,3 +240,20 @@ test("refuses a unique index over repeated values, and columns it can't take", a
   await sql`create table account.legacy (id integer primary key, name text)`.execute(database);
   expect(await refusal(encryptColumn(database, { ...person, table: "legacy", column: "name" }))).toBe("migration");
 });
+
+test("works on a table with deferred constraint triggers (the account system's checks), which would otherwise block the ALTER", async () => {
+  await sql`create function account.person_check() returns trigger language plpgsql as $$ begin return null; end $$`.execute(
+    database,
+  );
+  await sql`create constraint trigger person_check after insert or update on account.person deferrable initially deferred for each row execute function account.person_check()`.execute(
+    database,
+  );
+  const report = await encryptColumn(database, {
+    ...person,
+    column: "email",
+    index: { unique: true, normalize: "lowercase" },
+  });
+  expect(report.encrypted).toBe(5);
+  const dry = await encryptColumn(database, { ...person, column: "city", dryRun: true });
+  expect(dry.verified).toBe(4);
+});
