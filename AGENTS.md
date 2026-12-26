@@ -6,9 +6,17 @@ The guide for any agent (or person) working in this repository. It is vendor-neu
 
 Server-side field encryption at rest: AES-GCM with versioned keys from the environment, blind indexes for lookups and uniqueness, a field registry, and reversible column migrations with a dry run.
 
+It is the "Encrypted on Our Servers" protection of the Sharadox applications (the plan is `plan/2026-12-26-privacy-encryption.md` in sharadox-tool): every value the server must read is stored as `fe1.<key identifier>.<nonce>.<ciphertext and tag>`, looked up through blind indexes, and listed in the application's field registry. End-to-end encryption belongs to another library.
+
+- **Cryptography:** WebCrypto only (`crypto.subtle`: AES-256-GCM, HKDF-SHA-256, HMAC-SHA-256). Never home-made primitives, never `node:crypto` in the code (tests may use it to make independent vectors).
+- **Formats are fixed:** the ciphertext format, the HKDF info strings and the associated data are written into stored data. Changing any of them is a new version (`fe2`, `…/v2`) that still reads the old one; the fixed vectors in the tests must keep passing.
+- **Nothing secret leaves:** errors and reports never hold a key, a value or a ciphertext (tests check it); a keyring prints only its identifiers.
+- **Column migrations** always verify every value before dropping anything, run in one transaction, and have a dry run; each `column-encrypt` has its `column-decrypt` reverse, tested together on PGlite.
+
 ## Layout
 
-- `source/`: the code, one thing per folder named after it (`index.ts(x)`, with `type.ts`, `index.module.scss`, `unit-test.ts(x)`, `benchmark-test.ts` beside it); imports use the package name (`@sharadox/<repository>/…`), never `@/`
+- `source/`: the code, one thing per folder named after it (`index.ts`, with `type.ts` and `unit-test.ts` beside it); imports use the package name (`@sharadox/<repository>/…`), never `@/`. Values: `field-keyring`, `field-encrypt`, `field-decrypt`, `field-rotate`, `blind-index`, `field-registry`; migrations: `column-encrypt`, `column-decrypt`, `column-rotate`; building blocks: `base-64-url`, `key-derive`, `field-ciphertext`, `field-column`, `field-encryption-error`, `column-transaction`, `column-information`, `column-migration-check`, `row-batch`; `test-keyring` (fixed public keys for tests)
+- `source/test-fixture/`: test helpers (a PGlite table), not published or measured
 - `source/license/`: the license texts, `portuguese.md` (binding) and `english.md` (translation)
 - `.github/`: continuous integration and Dependabot, written by the tool's `workflow-sync` from `Sharadox/git-hub-action-library` (do not edit by hand)
 - `.husky/`: the pre-commit hook (lint-staged)
@@ -25,7 +33,7 @@ Server-side field encryption at rest: AES-GCM with versioned keys from the envir
 ## Commands
 
 - **Install:** `pnpm install` (pnpm is pinned in `package.json`; Node is the current LTS).
-- **Test:** `pnpm test:unit` (Vitest, 100% coverage), `pnpm test:benchmark`.
+- **Test:** `pnpm test:unit` (Vitest, 100% coverage; the column tests start Postgres in memory with PGlite through `@sharadox/database-web-library/memory-database`), `pnpm test:benchmark`.
 - **Build:** `pnpm build`.
 - **Lint:** `pnpm lint`, `pnpm type-check`, `pnpm format:check` (`pnpm format` fixes it).
 - **Documentation:** `pnpm documentation:build` (TypeDoc).
