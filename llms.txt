@@ -1,0 +1,10 @@
+# field-encryption-web-library
+
+> Server-side field encryption at rest: AES-GCM with versioned keys from the environment, blind indexes for lookups and uniqueness, a field registry, and reversible column migrations with a dry run.
+
+This file describes the repository itself, for language models and agents.
+
+- Repository: https://github.com/Sharadox/field-encryption-web-library (Sharadox organization; main branch `index`, work on `<feature>.development` → `development` → `index`)
+- Agents: AGENTS.md (purpose, layout, commands, rules, how its specialist agent works); the workspace guide is https://github.com/Sharadox/sharadox-tool/blob/index/AGENTS.md
+- Commands: pnpm install, pnpm test:unit, pnpm build, pnpm lint, pnpm type-check, pnpm verify
+- License: Sharadox Open Source License (Licença de Código Aberto Sharadox) 0.3.0; LICENSE.md links the binding Portuguese text (source/license/portuguese.md) and the English translation (source/license/english.md)
