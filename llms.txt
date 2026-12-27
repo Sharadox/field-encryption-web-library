@@ -1,10 +1,24 @@
 # field-encryption-web-library
 
-> Server-side field encryption at rest: AES-GCM with versioned keys from the environment, blind indexes for lookups and uniqueness, a field registry, and reversible column migrations with a dry run.
+> Server-side field encryption at rest for Postgres applications: AES-256-GCM with versioned master keys from the environment (a data key per column, derived with HKDF-SHA-256), blind indexes (HMAC-SHA-256) for lookups and uniqueness, a field registry saying how each stored column is protected, and reversible column migrations (encrypt, decrypt, rotate) with a dry run and a counts-only report. WebCrypto only.
 
 This file describes the repository itself, for language models and agents.
 
 - Repository: https://github.com/Sharadox/field-encryption-web-library (Sharadox organization; main branch `index`, work on `<feature>.development` → `development` → `index`)
+- Package: `@sharadox/field-encryption-web-library` (public, ESM, Node 26+); Kysely is a peer dependency (only the `column-*` modules use it)
+- Configuration: `FIELD_ENCRYPTION_KEYS` (JSON list of `{ "identifier", "key" }`, current first; each key 32 random bytes base64url) and `FIELD_INDEX_KEY`, server only
+- Formats: ciphertext `fe1.<key identifier>.<nonce>.<ciphertext and tag>` (base64url); associated data `sharadox-field/v1|<schema>.<table>.<column>|<row id or empty>`; data key HKDF info `sharadox-field/v1|<column>`; blind-index key HKDF info `sharadox-field-index/v1|<column>`
+- Entry points (each `@sharadox/field-encryption-web-library/<module>`, types at `…/<module>/type`):
+  - field-keyring: createFieldKeyring, readFieldKeyring, createFieldKey
+  - field-encrypt: encryptField; field-decrypt: decryptField; field-rotate: rotateField
+  - blind-index: blindIndex, normalizeIndexValue
+  - field-registry: defineFieldRegistry, fieldProtection
+  - column-encrypt: encryptColumn; column-decrypt: decryptColumn; column-rotate: rotateColumn
+  - field-encryption-error: FieldEncryptionError, isFieldEncryptionError
+  - building blocks: base-64-url, key-derive, field-ciphertext, field-column, column-transaction, column-information, column-migration-check, row-batch
+  - test-keyring: createTestFieldKeyring (fixed public keys, tests only)
+- Errors never contain keys, values or ciphertexts; reports hold counts only
+- Docs: README.md (purpose, install, configuration, full API, examples, what it protects and what it doesn't)
 - Agents: AGENTS.md (purpose, layout, commands, rules, how its specialist agent works); the workspace guide is https://github.com/Sharadox/sharadox-tool/blob/index/AGENTS.md
 - Commands: pnpm install, pnpm test:unit, pnpm build, pnpm lint, pnpm type-check, pnpm verify
 - License: Sharadox Open Source License (Licença de Código Aberto Sharadox) 0.3.0; LICENSE.md links the binding Portuguese text (source/license/portuguese.md) and the English translation (source/license/english.md)
