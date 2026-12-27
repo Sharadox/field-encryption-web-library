@@ -257,3 +257,22 @@ test("works on a table with deferred constraint triggers (the account system's c
   const dry = await encryptColumn(database, { ...person, column: "city", dryRun: true });
   expect(dry.verified).toBe(4);
 });
+
+test("inside a caller's transaction, deferred constraint triggers are deferred again afterwards (later migrations keep their deferral)", async () => {
+  await sql`create function account.person_city_check() returns trigger language plpgsql as $$
+    begin
+      if exists (select 1 from account.person where city = 'Nowhere') then raise exception 'nowhere'; end if;
+      return null;
+    end $$`.execute(database);
+  await sql`create constraint trigger person_city_check after insert or update on account.person deferrable initially deferred for each row execute function account.person_city_check()`.execute(
+    database,
+  );
+  await database.transaction().execute(async (transaction) => {
+    await encryptColumn(transaction, { ...person, column: "email", index: { unique: true, normalize: "lowercase" } });
+    await sql`update account.person set city = 'Nowhere' where city = 'Faro'`.execute(transaction);
+    await sql`update account.person set city = 'Faro' where city = 'Nowhere'`.execute(transaction);
+  });
+  expect((await readPeople(database)).filter((row) => (row as { city: string | null }).city === "Faro")).toHaveLength(
+    2,
+  );
+});
