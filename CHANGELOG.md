@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/field-encryption-web-library`, newest first.
 
+## 0.1.2
+
+After a column migration, deferrable initially deferred constraints are deferred again, so later migrations in the same transaction keep their deferral.
+
 ## 0.1.1
 
 Column migrations make deferred constraints immediate first, so tables with deferred constraint triggers (the account system's) can be migrated.
