@@ -1,24 +1,366 @@
-# field-encryption-web-library
+# @sharadox/field-encryption-web-library
 
-> Server-side field encryption at rest for Postgres applications: AES-256-GCM with versioned master keys from the environment (a data key per column, derived with HKDF-SHA-256), blind indexes (HMAC-SHA-256) for lookups and uniqueness, a field registry saying how each stored column is protected, and reversible column migrations (encrypt, decrypt, rotate) with a dry run and a counts-only report. WebCrypto only.
+> Server-side field encryption at rest: AES-GCM with versioned keys from the environment, blind indexes for lookups and uniqueness, a field registry, and reversible column migrations with a dry run.
 
-This file describes the repository itself, for language models and agents.
+Full documentation: https://sharadox.com/en/documentation/field-encryption-web-library
 
-- Repository: https://github.com/Sharadox/field-encryption-web-library (Sharadox organization; main branch `index`, work on `<feature>.development` → `development` → `index`)
-- Package: `@sharadox/field-encryption-web-library` (public, ESM, Node 26+); Kysely is a peer dependency (only the `column-*` modules use it)
-- Configuration: `FIELD_ENCRYPTION_KEYS` (JSON list of `{ "identifier", "key" }`, current first; each key 32 random bytes base64url) and `FIELD_INDEX_KEY`, server only
-- Formats: ciphertext `fe1.<key identifier>.<nonce>.<ciphertext and tag>` (base64url); associated data `sharadox-field/v1|<schema>.<table>.<column>|<row id or empty>`; data key HKDF info `sharadox-field/v1|<column>`; blind-index key HKDF info `sharadox-field-index/v1|<column>`
-- Entry points (each `@sharadox/field-encryption-web-library/<module>`, types at `…/<module>/type`):
-  - field-keyring: createFieldKeyring, readFieldKeyring, createFieldKey
-  - field-encrypt: encryptField; field-decrypt: decryptField; field-rotate: rotateField
-  - blind-index: blindIndex, normalizeIndexValue
-  - field-registry: defineFieldRegistry, fieldProtection
-  - column-encrypt: encryptColumn; column-decrypt: decryptColumn; column-rotate: rotateColumn
-  - field-encryption-error: FieldEncryptionError, isFieldEncryptionError
-  - building blocks: base-64-url, key-derive, field-ciphertext, field-column, column-transaction, column-information, column-migration-check, row-batch
-  - test-keyring: createTestFieldKeyring (fixed public keys, tests only)
-- Errors never contain keys, values or ciphertexts; reports hold counts only
-- Docs: README.md (purpose, install, configuration, full API, examples, what it protects and what it doesn't)
-- Agents: AGENTS.md (purpose, layout, commands, rules, how its specialist agent works); the workspace guide is https://github.com/Sharadox/sharadox-tool/blob/index/AGENTS.md
-- Commands: pnpm install, pnpm test:unit, pnpm build, pnpm lint, pnpm type-check, pnpm verify
-- License: Sharadox Open Source License (Licença de Código Aberto Sharadox) 0.3.0; LICENSE.md links the binding Portuguese text (source/license/portuguese.md) and the English translation (source/license/english.md)
+Server-side field encryption at rest: AES-256-GCM with versioned master keys from the environment, a separate data
+key per column, blind indexes for lookups and uniqueness, a field registry that says how every stored column is
+protected, and reversible column migrations (encrypt, decrypt, rotate) with a dry run and a counts-only report.
+
+It is the "Encrypted on Our Servers" kind of protection: the server holds the keys and opens a value when it needs
+it (to send an email, to show a page), while the database, its backups and anyone reading them see only
+ciphertext. End-to-end encryption, where the server never holds the key, is another library's job.
+
+Only WebCrypto is used (`globalThis.crypto.subtle`: AES-GCM, HKDF-SHA-256, HMAC-SHA-256): no home-made
+cryptography, no native modules. It runs on Node (26 and later), on Vercel Functions and in any runtime with
+WebCrypto.
+
+## Configuration
+
+Two variables per project and environment, read on the server only (`readFieldKeyring()`), set as sensitive
+variables (for example in the Vercel project) and recorded in the credentials manager first:
+
+| Variable                | Value                                                                                                      |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `FIELD_ENCRYPTION_KEYS` | A JSON list of `{ "identifier": "…", "key": "…" }`, the current key first, then the older ones still read. |
+| `FIELD_INDEX_KEY`       | The blind-index key.                                                                                       |
+
+Every key is 32 random bytes as base64url without padding (43 characters): make one with `createFieldKey()`:
+
+```sh
+node --input-type=module -e 'import { createFieldKey } from "@sharadox/field-encryption-web-library/field-keyring"; console.log(createFieldKey())'
+```
+
+An identifier is 1 to 32 lowercase letters, digits or hyphens (`2026-12`) and is never reused for another key.
+Production and development never share keys. **Losing a key loses every value encrypted under it**: keep the
+credentials manager's history as the backup.
+
+**Rotating a master key:** put the new key first in `FIELD_ENCRYPTION_KEYS` (the old one after it), deploy, run
+`rotateColumn` over every encrypted column (a forward migration), then remove the old key. The index key is not
+rotated this way (see What this protects and what it doesn't).
+
+## Formats
+
+- **Field ciphertext:** `fe1.<key identifier>.<nonce>.<ciphertext and tag>`, base64url without padding. AES-256-GCM,
+  a random 96-bit nonce per value, the 128-bit tag at the end.
+- **The column's data key:** HKDF-SHA-256 of the master key, empty salt, info `sharadox-field/v1|<schema>.<table>.<column>`.
+- **Associated data:** `sharadox-field/v1|<schema>.<table>.<column>|<row id or empty>`: a ciphertext opens only in
+  its own column, and in its own row when it was bound to one.
+- **Blind index:** HMAC-SHA-256 of the normalized value under the column's index key (HKDF-SHA-256 of the index key,
+  info `sharadox-field-index/v1|<schema>.<table>.<column>`), base64url (43 characters).
+
+## API
+
+Every module is its own entry point: `@sharadox/field-encryption-web-library/<module>`, its types at
+`…/<module>/type`. Every error is a `FieldEncryptionError` whose message never holds a key, a value or a
+ciphertext.
+
+### Keys: `field-keyring`
+
+- `createFieldKeyring({ keys: { identifier: string; key: string }[]; indexKey: string }): FieldKeyring`: the first
+  key is the current one. Refuses an empty list, a malformed or repeated identifier, a key that is not exactly 32
+  bytes of base64url, a repeated key, and an index key equal to a master key (`keyring` errors naming the key's
+  position and identifier, never its material).
+- `readFieldKeyring(environment = process.env): FieldKeyring`: from `FIELD_ENCRYPTION_KEYS` and `FIELD_INDEX_KEY`.
+- `createFieldKey(): string`: 32 random bytes as base64url.
+- `FieldKeyring`: `currentKeyIdentifier`, `keyIdentifiers`, `hasKey(identifier)`,
+  `encryptionKey(column, identifier?): Promise<CryptoKey>`, `indexKey(column): Promise<CryptoKey>`, `toJSON()`.
+  Derived keys are non-extractable CryptoKeys, cached per keyring; printing or serializing a keyring shows only its
+  identifiers. `FIELD_ENCRYPTION_KEY_INFO` and `FIELD_INDEX_KEY_INFO` are the HKDF info prefixes.
+
+### Values: `field-encrypt`, `field-decrypt`, `field-rotate`, `blind-index`
+
+- `encryptField(keyring, { column, value, row? }): Promise<string>`: `column` is `<schema>.<table>.<column>`.
+- `decryptField(keyring, { column, ciphertext, row? }): Promise<string>`: refuses a malformed column (`column`),
+  something that isn't a field ciphertext (`format`), an unknown version (`version`), a key the keyring lacks
+  (`key-identifier`), and a wrong key, column or row or any changed byte (`authentication`).
+- `rotateField(keyring, { column, ciphertext, row? }): Promise<string>`: opens it, then gives the same string when
+  it is already under the current key, or the value encrypted again under it.
+- `blindIndex(keyring, { column, value, normalize?: "lowercase" | "exact" }): Promise<string>`: `lowercase` trims,
+  lowercases and composes (NFC) first; `exact` (the default) keeps every character.
+  `normalizeIndexValue(value, normalize)` is that step alone.
+
+### The registry: `field-registry`
+
+- `defineFieldRegistry(entries): FieldRegistry`: each entry is
+  `{ schema, table, column, protection: "end-to-end" | "server" | "none", reason? }`, where `reason` is an
+  internationalization key in kebab case, required for `none`. Refuses repeated columns, names that are not snake
+  case and unknown protections (`registry` errors). The registry is frozen; `registry.entries` lists them,
+  `registry.entry(column)` finds one.
+- `fieldProtection(registry, "<schema>.<table>.<column>"): FieldProtection`: a column missing from the registry is
+  an error, never silently unprotected.
+
+The registry is what an application shows in its Encryption area and its privacy policy: Encrypted End to End,
+Encrypted on Our Servers, or Not Encrypted with the reason.
+
+### Column migrations: `column-encrypt`, `column-decrypt`, `column-rotate`
+
+Each takes a `Kysely` database or a transaction and runs in one transaction: its own, or the one given (a dry run
+inside a given transaction rolls back to a savepoint). Rows need an `id uuid`; values are paged by it. Reports hold
+counts only.
+
+- `encryptColumn(database, { schema, table, column, keyring, index?: { unique, normalize }, rowBound?, batchSize? = 500, dryRun? }): Promise<ColumnEncryptReport>`:
+  adds `<column>_ciphertext text` (and `<column>_index text`), encrypts every row in batches, opens every value again
+  and compares it (and its blind index) with the original, sets NOT NULL where the column had it, adds the unique
+  (`<table>_<column>_index_unique`) or plain (`<table>_<column>_index_lookup`) index, then drops the plain column,
+  which takes its own indexes and checks with it. Only `text` and `character varying` columns. The report:
+  `{ rows, encrypted, verified, nullRows, indexCollisions, droppedIndexes, droppedConstraints, dryRun }`.
+- `decryptColumn(database, { schema, table, column, keyring, rowBound?, batchSize?, dryRun? }): Promise<ColumnDecryptReport>`:
+  the exact reverse; the plain column comes back as `text` at the table's end, NOT NULL where the ciphertext was,
+  without the indexes and checks it had before (the calling migration adds them again). The report:
+  `{ rows, decrypted, verified, nullRows, droppedIndexes, dryRun }`.
+- `rotateColumn(database, { schema, table, column, keyring, rowBound?, batchSize?, dryRun? }): Promise<ColumnRotateReport>`:
+  re-encrypts every value not yet under the current key. The report:
+  `{ rows, rotated, alreadyCurrent, verified, nullRows, dryRun }`.
+
+Any value that doesn't read back exactly, or a unique index over repeated values, rolls everything back with a
+`verification` error; a column a migration can't take (missing, already there, not text, no `id uuid`, a bad batch
+size, names over 63 characters) is a `migration` error. Every updated row fires the table's triggers: the audit
+trigger records the migration as a system job's update.
+
+### Building blocks
+
+- `base-64-url`: `encodeBase64Url(bytes)`, `decodeBase64Url(text)` (canonical form only).
+- `key-derive`: `deriveBytes(material, { salt?, info, length })` (HKDF-SHA-256), `importEncryptionKey(bytes)`,
+  `importIndexKey(bytes)`.
+- `field-ciphertext`: `formatFieldCiphertext(parts)`, `parseFieldCiphertext(text)`, `fieldAssociatedData(column, row?)`,
+  `FIELD_CIPHERTEXT_VERSION`, `FIELD_NONCE_LENGTH`, `FIELD_TAG_LENGTH`.
+- `field-column`: `checkFieldColumn(name)`, `fieldColumn({ schema, table, column })`.
+- `field-encryption-error`: `FieldEncryptionError` (`code`: `keyring`, `column`, `format`, `version`,
+  `key-identifier`, `authentication`, `registry`, `migration`, `verification`), `isFieldEncryptionError(error, code?)`.
+- `column-transaction`: `runColumnTransaction(database, dryRun, work)`.
+- `column-information`: `readColumnInformation(database, { schema, table, column })`,
+  `countColumnDependents(database, { schema, table, column })`.
+- `column-migration-check`: `checkColumnMigration({ schema, table, column, batchSize })`,
+  `checkRowIdentifier(database, { schema, table })`.
+- `row-batch`: `readRowBatches(database, options)`, `readRows(database, options)`, `writeRows(database, options)`.
+- `test-keyring`: `createTestFieldKeyring({ current?, only? })`, `TEST_FIELD_KEYS`, `TEST_FIELD_INDEX_KEY`: fixed,
+  public keys for tests only.
+
+## Examples
+
+Reading and writing an encrypted column:
+
+```ts
+import { readFieldKeyring } from "@sharadox/field-encryption-web-library/field-keyring";
+import { encryptField } from "@sharadox/field-encryption-web-library/field-encrypt";
+import { decryptField } from "@sharadox/field-encryption-web-library/field-decrypt";
+import { blindIndex } from "@sharadox/field-encryption-web-library/blind-index";
+
+const keyring = readFieldKeyring();
+const column = "account.email.address";
+
+await database
+  .insertInto("email")
+  .values({
+    account_id: accountId,
+    address_ciphertext: await encryptField(keyring, { column, value: address }),
+    address_index: await blindIndex(keyring, { column, value: address, normalize: "lowercase" }),
+  })
+  .execute();
+
+const row = await database
+  .selectFrom("email")
+  .where("address_index", "=", await blindIndex(keyring, { column, value: typed, normalize: "lowercase" }))
+  .select(["account_id", "address_ciphertext"])
+  .executeTakeFirst();
+const shown = row && (await decryptField(keyring, { column, ciphertext: row.address_ciphertext }));
+```
+
+A migration, tried first with a dry run:
+
+```ts
+import { encryptColumn } from "@sharadox/field-encryption-web-library/column-encrypt";
+
+const options = {
+  schema: "account",
+  table: "email",
+  column: "address",
+  keyring,
+  index: { unique: true, normalize: "lowercase" },
+} as const;
+console.log(await encryptColumn(database, { ...options, dryRun: true })); // counts only
+await encryptColumn(database, options);
+```
+
+The registry:
+
+```ts
+import { defineFieldRegistry, fieldProtection } from "@sharadox/field-encryption-web-library/field-registry";
+
+export const FIELD_REGISTRY = defineFieldRegistry([
+  { schema: "account", table: "email", column: "address", protection: "server", reason: "email-sent-by-server" },
+  { schema: "platform", table: "payment", column: "amount", protection: "none", reason: "amount-balanced-by-database" },
+]);
+fieldProtection(FIELD_REGISTRY, "account.email.address"); // "server"
+```
+
+## What this protects and what it doesn't
+
+It protects:
+
+- **The database at rest, its backups and dumps, and anyone who reads them** without the keys (a leaked backup, a
+  database provider's staff, a stolen connection string): they see ciphertext, blind indexes, ids, sizes and times.
+- **Moving values around:** a ciphertext opens only in its own column (and row, when bound), so copying one into
+  another column or row is detected.
+- **Changes:** any changed byte is detected (GCM's tag); nothing is silently accepted.
+
+It does not protect:
+
+- **Against the server itself, or anyone holding the keys** (a compromised deployment, its environment variables):
+  the server opens values to do its job. That is what end-to-end encryption is for.
+- **Equality:** blind indexes show which rows hold equal values (after normalizing) in the same column, and allow
+  checking a guessed value against them by someone holding the index key. Only columns that need lookups or
+  uniqueness get one.
+- **Length:** a ciphertext is as long as its value plus 16 bytes; values are not padded.
+- **What isn't encrypted:** ids, times, amounts and whatever the registry lists as Not Encrypted, with its reason.
+- **Key loss:** a lost key means lost values; keep the credentials history.
+- **Index key rotation:** the index key isn't versioned; changing it means computing every blind index again (not
+  provided in this version).
+
+## Install
+
+```sh
+pnpm add @sharadox/field-encryption-web-library
+```
+
+## API
+
+Each export in a line: its signature and the first sentence of its JSDoc. Its properties, examples and the rest of its words: https://sharadox.com/en/documentation/field-encryption-web-library.
+
+### `@sharadox/field-encryption-web-library/base-64-url`
+
+- `encodeBase64Url(bytes: Uint8Array): string`: Bytes as base64url (RFC 4648 section 5) without padding, the text form of every key, nonce and ciphertext here.
+- `decodeBase64Url(text: string): Uint8Array`: The bytes of base64url text without padding.
+- `type Base64Url = string`: Text in base64url (RFC 4648 section 5), without padding.
+
+### `@sharadox/field-encryption-web-library/blind-index`
+
+- `normalizeIndexValue(value: string, normalize: IndexNormalize): string`: A value as a blind index compares it: `lowercase` trims, lowercases and composes it (NFC); `exact` keeps it.
+- `blindIndex(keyring: FieldKeyring, properties: BlindIndexOptions): Promise<string>`: A blind index of a value: HMAC-SHA-256 of the normalized value under the column's own index key (HKDF-SHA-256 of the keyring's index key, info `sharadox-field-index/v1|<column>`), as base64url (43 characters).
+- `type IndexNormalize = "lowercase" | "exact"`: How a value is made comparable before indexing: `lowercase` trims it, lowercases it and composes it (Unicode NFC), for Emails and Identifiers; `exact` keeps every character as it is.
+- `interface BlindIndexOptions`: What {@link blindIndex} indexes.
+
+### `@sharadox/field-encryption-web-library/column-decrypt`
+
+- `decryptColumn(database: Kysely<Schema>, properties: DecryptColumnOptions): Promise<ColumnDecryptReport>`: The exact reverse of `encryptColumn`, so an encryption can be undone by a later forward migration: in one transaction (its own, or the one given), adds the plain `<column> text`, decrypts every row in batches by id, reads every value back and compares it with its ciphertext's, sets NOT NULL where the ciphertext had it, then drops `<column>_index` (when there) and `<column>_ciphertext`.
+- `interface DecryptColumnOptions`: What {@link decryptColumn} decrypts, and how.
+- `interface ColumnDecryptReport`: What {@link decryptColumn} did: counts only, never a value.
+
+### `@sharadox/field-encryption-web-library/column-encrypt`
+
+- `encryptColumn(database: Kysely<Schema>, properties: EncryptColumnOptions): Promise<ColumnEncryptReport>`: Encrypts a plain column in place, in one transaction (its own, or the one given): adds `<column>_ciphertext text` (and `<column>_index text` with an index), encrypts every row in batches by id, opens every value again and compares it with the original (and its blind index), sets NOT NULL where the column had it, adds the (unique) index on `<column>_index`, then drops the plain column (and with it its indexes and checks).
+- `interface EncryptColumnOptions`: What {@link encryptColumn} encrypts, and how.
+- `interface ColumnEncryptReport`: What {@link encryptColumn} did: counts only, never a value.
+
+### `@sharadox/field-encryption-web-library/column-information`
+
+- `readColumnInformation(database: Kysely<Schema>, properties: FieldColumnParts): Promise<ColumnInformation | undefined>`: A column's type and whether it accepts null, or undefined when the schema, table or column doesn't exist.
+- `countColumnDependents(database: Kysely<Schema>, properties: FieldColumnParts): Promise<ColumnDependents>`: How many indexes and constraints (checks, unique keys; not its NOT NULL, which Postgres 18 also keeps as a constraint) depend on a column, from `pg_depend`: Postgres drops them with the column, so a column migration reports them.
+- `interface ColumnInformation`: A column's type and nullability, as information_schema gives them.
+- `interface ColumnDependents`: How many indexes and constraints (not NOT NULL) depend on a column: Postgres drops them with it.
+- `type ColumnInformationOptions = FieldColumnParts`: The column to look at.
+
+### `@sharadox/field-encryption-web-library/column-migration-check`
+
+- `checkColumnMigration(properties: ColumnMigrationCheckOptions): ColumnMigrationNames`: Checks a column migration's options before it starts (snake-case names, a positive whole batch size, every name it adds within Postgres's 63 characters) and gives the names it works with.
+- `checkRowIdentifier(database: Kysely<Schema>, properties: RowIdentifierOptions): Promise<void>`: Checks that the table's rows each have an `id uuid` (the Sharadox rule), which migrations page by and, for values bound to their row, bind to.
+- `interface ColumnMigrationCheckOptions extends FieldColumnParts`: What {@link checkColumnMigration} checks.
+- `interface ColumnMigrationNames`: The names a column migration works with.
+- `interface RowIdentifierOptions`: The table a migration works on.
+
+### `@sharadox/field-encryption-web-library/column-rotate`
+
+- `rotateColumn(database: Kysely<Schema>, properties: DecryptColumnOptions): Promise<ColumnRotateReport>`: Re-encrypts every value of `<column>_ciphertext` under the keyring's current key, in one transaction (its own, or the one given), in batches by id: values already under it stay exactly as they are; each rewritten value is read back, must be under the current key and open to what it held before.
+- `type RotateColumnOptions = DecryptColumnOptions`: What {@link rotateColumn} rotates, and how: the same options as decrypting it.
+- `interface ColumnRotateReport`: What {@link rotateColumn} did: counts only, never a value.
+
+### `@sharadox/field-encryption-web-library/column-transaction`
+
+- `runColumnTransaction(database: Kysely<Schema>, dryRun: boolean, given: ColumnTransactionWork<Schema, Result>): Promise<Result>`: Runs a column migration's work in one transaction: its own (committed, or rolled back on a dry run) or, when given one, the caller's (a dry run then rolls back to a savepoint, leaving the rest of the caller's transaction as it was).
+- `type ColumnTransactionWork = (transaction: Kysely<Schema>) => Promise<Result>`: The work {@link runColumnTransaction} runs, given the transaction to run it in.
+
+### `@sharadox/field-encryption-web-library/field-ciphertext`
+
+- `FIELD_CIPHERTEXT_VERSION: "fe1"`: The format version every ciphertext of this library starts with.
+- `FIELD_NONCE_LENGTH: 12`: AES-GCM's nonce length in bytes (96 bits).
+- `FIELD_TAG_LENGTH: 16`: AES-GCM's tag length in bytes.
+- `formatFieldCiphertext(properties: FieldCiphertextParts): string`: The text form of a field ciphertext: `fe1.<key identifier>.<nonce>.<ciphertext and tag>`, base64url without padding.
+- `parseFieldCiphertext(text: string): FieldCiphertextParts`: The parts of a field ciphertext, checked: version `fe1` (another `fe<number>` is a `version` error), a key identifier, a 12-byte nonce and at least a 16-byte tag, in canonical base64url (anything else is a `format` error).
+- `fieldAssociatedData(column: string, row?: string): Uint8Array<ArrayBuffer>`: AES-GCM's associated data for a value: `sharadox-field/v1|<column>|<row or empty>`, so a ciphertext opens only in its own column (and its own row, when bound to one).
+- `interface FieldCiphertextParts`: The parts of a field ciphertext, `fe1.<key identifier>.<nonce>.<ciphertext and tag>`.
+
+### `@sharadox/field-encryption-web-library/field-column`
+
+- `checkFieldColumn(name: string): FieldColumnParts`: Checks a column's full name, `<schema>.<table>.<column>` (each part snake case, starting with a letter, at most 63 characters), and gives its parts.
+- `fieldColumn(properties: FieldColumnParts): string`: A column's full name from its parts, checked.
+- `interface FieldColumnParts`: A stored column, named by its three parts (each snake case, at most 63 characters, as Postgres allows).
+- `type FieldColumn = string`: A column's full name, `<schema>.<table>.<column>`, for example `account.email.address`.
+
+### `@sharadox/field-encryption-web-library/field-decrypt`
+
+- `decryptField(keyring: FieldKeyring, properties: DecryptFieldOptions): Promise<string>`: Opens a field ciphertext of its column (and row, when it was bound to one) with whichever key of the keyring it names.
+- `interface DecryptFieldOptions`: What {@link decryptField} opens.
+
+### `@sharadox/field-encryption-web-library/field-encrypt`
+
+- `encryptField(keyring: FieldKeyring, properties: EncryptFieldOptions): Promise<string>`: Encrypts a value for its column under the keyring's current key: AES-256-GCM with the column's own data key (HKDF-SHA-256 of the master key, info `sharadox-field/v1|<column>`), a random 96-bit nonce and the associated data `sharadox-field/v1|<column>|<row or empty>`.
+- `interface EncryptFieldOptions`: What {@link encryptField} encrypts.
+
+### `@sharadox/field-encryption-web-library/field-encryption-error`
+
+- `class FieldEncryptionError extends Error`: Every error this library throws.
+- `isFieldEncryptionError(error: unknown, code?: FieldEncryptionErrorCode): error is FieldEncryptionError`: Whether something thrown is a {@link FieldEncryptionError}, of the given code when one is given.
+- `type FieldEncryptionErrorCode = "keyring" | "column" | "format" | "version" | "key-identifier" | "authentication" | "registry" | "migration" | "verification"`: What went wrong, so callers can tell the cases apart without reading messages: - `keyring`: a key list or index key that is missing, malformed, the wrong length or repeated; - `column`: a column name that is not `<schema>.<table>.<column>` in snake case; - `format`: a value that is not a field ciphertext at all; - `version`: a field ciphertext of a format version this library does not know; - `key-identifier`: a ciphertext under a key the keyring does not hold; - `authentication`: a ciphertext that does not open: a wrong key, column or row, or a changed byte; - `registry`: a field registry entry that is malformed, repeated or missing; - `migration`: a column migration that cannot start (a missing or existing column, an unsupported type); - `verification`: a column migration whose values did not all read back exactly (nothing is kept).
+
+### `@sharadox/field-encryption-web-library/field-keyring`
+
+- `FIELD_ENCRYPTION_KEY_INFO: "sharadox-field/v1|"`: The HKDF info of a column's data key.
+- `FIELD_INDEX_KEY_INFO: "sharadox-field-index/v1|"`: The HKDF info of a column's blind-index key.
+- `createFieldKeyring(properties: FieldKeyringInput): FieldKeyring`: A keyring from master keys (the current one first) and a blind-index key.
+- `readFieldKeyring(environment?: FieldKeyringEnvironment): FieldKeyring`: The keyring of the environment: `FIELD_ENCRYPTION_KEYS`, a JSON list of `{ "identifier", "key" }` with the current key first, and `FIELD_INDEX_KEY`.
+- `createFieldKey(): string`: A new random key (32 bytes from WebCrypto's generator, as base64url): a master key or an index key.
+- `interface FieldKeyInput`: One master key: its identifier (written in every ciphertext) and its 32 random bytes as base64url.
+- `interface FieldKeyringInput`: What {@link createFieldKeyring} takes.
+- `interface FieldKeyring`: The keys of one project and environment.
+- `type FieldKeyringEnvironment = Record<string, string | undefined>`: Where {@link readFieldKeyring} reads its two variables.
+
+### `@sharadox/field-encryption-web-library/field-registry`
+
+- `defineFieldRegistry(entries: readonly FieldRegistryEntry[]): FieldRegistry`: An application's field registry: every column it stores, how it is protected and, when not encrypted, why (an internationalization key the application translates).
+- `fieldProtection(registry: FieldRegistry, column: string): FieldProtection`: How a column is protected.
+- `type FieldProtection = "end-to-end" | "server" | "none"`: How a stored column is protected, as an application shows it to its people: - `end-to-end`: Encrypted End to End: encrypted on the person's device; our servers never hold the key; - `server`: Encrypted on Our Servers: encrypted at rest with this library; our server opens it to do its job; - `none`: Not Encrypted, always with the reason why.
+- `type FieldRegistryEntry = FieldColumnParts & ({ protection: "end-to-end" | "server"; reason?: string } | { protection: "none"; reason: string })`: One stored column and its protection.
+- `interface FieldRegistry`: An application's list of what it stores and how each column is protected.
+
+### `@sharadox/field-encryption-web-library/field-rotate`
+
+- `rotateField(keyring: FieldKeyring, properties: DecryptFieldOptions): Promise<string>`: A ciphertext under the keyring's current key.
+- `type RotateFieldOptions = DecryptFieldOptions`: What {@link rotateField} rotates: the same as opening it.
+
+### `@sharadox/field-encryption-web-library/key-derive`
+
+- `deriveBytes(material: Uint8Array, properties: DeriveBytesOptions): Promise<Uint8Array<ArrayBufferLike>>`: HKDF-SHA-256 (RFC 5869) through WebCrypto: `length` bytes derived from `material` for the purpose `info`.
+- `importEncryptionKey(bytes: Uint8Array): Promise<CryptoKey>`: An AES-256-GCM key from 32 bytes, for encrypting and decrypting only, which can't be read back.
+- `importIndexKey(bytes: Uint8Array): Promise<CryptoKey>`: An HMAC-SHA-256 key, for signing (computing blind indexes) only, which can't be read back.
+- `interface DeriveBytesOptions`: What {@link deriveBytes} derives.
+
+### `@sharadox/field-encryption-web-library/row-batch`
+
+- `readRowBatches(database: Kysely<Schema>, properties: ReadRowBatchesOptions): AsyncGenerator<TextRow[]>`: Every row of a table, ordered by id, in batches (keyset paging on `id`), with the columns asked for as text.
+- `readRows(database: Kysely<Schema>, properties: ReadRowsOptions): Promise<TextRow[]>`: The rows with these ids, ordered by id, with the columns asked for as text.
+- `writeRows(database: Kysely<Schema>, properties: WriteRowsOptions): Promise<void>`: Sets several columns of many rows in one statement (`update … from unnest(…)`), each value given as text.
+- `type TextRow = { id: string } & Record<string, string | null>`: A row as text: its id and the columns asked for (null where the value is null).
+- `interface RowTable`: The table to read or write: every row has an `id uuid`.
+- `interface ReadRowBatchesOptions extends RowTable`: What {@link readRowBatches} reads.
+- `interface ReadRowsOptions extends RowTable`: What {@link readRows} reads.
+- `interface WriteRowsOptions extends RowTable`: What {@link writeRows} writes.
+
+### `@sharadox/field-encryption-web-library/test-keyring`
+
+- `TEST_FIELD_KEYS: Readonly<Record<TestFieldKeyIdentifier, string>>`: Fixed, public keys for tests only: never use them for real data.
+- `TEST_FIELD_INDEX_KEY: string`: A fixed, public index key for tests only.
+- `createTestFieldKeyring(properties?: TestFieldKeyringOptions): FieldKeyring`: A keyring of fixed, public keys, for tests (this library's and applications'): `test-current` then `test-old` by default.
+- `type TestFieldKeyIdentifier = "test-current" | "test-old" | "test-other"`: The identifiers of the test keys.
+- `interface TestFieldKeyringOptions`: Which test keyring {@link createTestFieldKeyring} makes.
