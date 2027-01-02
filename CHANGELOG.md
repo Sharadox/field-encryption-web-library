@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/field-encryption-web-library`, newest first.
 
+## 0.1.3
+
+Documentation from its JSDoc: documentation.json, llms.txt and a short README, written by documentation-generate; a shorter agent guide.
+
 ## 0.1.2
 
 After a column migration, deferrable initially deferred constraints are deferred again, so later migrations in the same transaction keep their deferral.
